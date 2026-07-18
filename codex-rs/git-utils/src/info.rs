@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::process::Stdio;
 
 use codex_file_system::ExecutorFileSystem;
 use codex_file_system::FindUpErrorPolicy;
@@ -68,6 +70,10 @@ pub async fn get_git_repo_root_with_fs(
 /// Timeout for git commands to prevent freezing on large repositories
 const GIT_COMMAND_TIMEOUT: TokioDuration = TokioDuration::from_secs(5);
 const DISABLED_HOOKS_PATH: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(windows)]
+const PROCESS_TREE_REAP_TIMEOUT: TokioDuration = TokioDuration::from_secs(2);
 
 #[derive(Serialize, Deserialize, Clone, Debug, JsonSchema, TS)]
 pub struct GitInfo {
@@ -453,12 +459,57 @@ async fn run_git_command_with_timeout_from(
         .args(args)
         .current_dir(cwd)
         .kill_on_drop(true);
-    let result = timeout(GIT_COMMAND_TIMEOUT, command.output()).await;
 
-    match result {
-        Ok(Ok(output)) => Some(output),
-        _ => None, // Timeout or error
+    #[cfg(windows)]
+    {
+        return command_output_with_process_tree_timeout(command, GIT_COMMAND_TIMEOUT).await;
     }
+
+    #[cfg(not(windows))]
+    match timeout(GIT_COMMAND_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => Some(output),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+async fn command_output_with_process_tree_timeout(
+    mut command: Command,
+    duration: TokioDuration,
+) -> Option<std::process::Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command.spawn().ok()?;
+    let process_id = child.id();
+    let mut output = Box::pin(child.wait_with_output());
+
+    match timeout(duration, output.as_mut()).await {
+        Ok(Ok(output)) => Some(output),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            if let Some(process_id) = process_id {
+                kill_windows_process_tree(process_id).await;
+                let _ = timeout(PROCESS_TREE_REAP_TIMEOUT, output.as_mut()).await;
+            }
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn kill_windows_process_tree(process_id: u32) {
+    let process_id = process_id.to_string();
+    let mut command = Command::new("taskkill");
+    command
+        .args(["/PID", process_id.as_str(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = timeout(PROCESS_TREE_REAP_TIMEOUT, command.status()).await;
 }
 
 async fn get_git_remotes(cwd: &Path) -> Option<Vec<String>> {
@@ -1126,6 +1177,36 @@ mod tests {
                 "version --build-options".to_string(),
                 format!("-c {disabled_hooks} -c core.fsmonitor=true status --porcelain"),
             ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn command_timeout_kills_wrapped_process_tree() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let wrapper = temp_dir.path().join("wrapper.cmd");
+        let survived = temp_dir.path().join("git-child-survived");
+        let survived_path = survived.to_string_lossy().replace('\'', "''");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "@echo off\r\n\
+                 powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 3; Set-Content -LiteralPath '{survived_path}' -Value survived\"\r\n"
+            ),
+        )
+        .expect("write Git wrapper");
+
+        let mut command = Command::new("cmd.exe");
+        command.args(["/D", "/S", "/C"]).arg(&wrapper);
+        let output =
+            command_output_with_process_tree_timeout(command, TokioDuration::from_millis(500))
+                .await;
+        tokio::time::sleep(TokioDuration::from_secs(4)).await;
+
+        assert!(output.is_none(), "wrapper unexpectedly completed");
+        assert!(
+            !survived.exists(),
+            "wrapped child survived the command timeout"
         );
     }
 }
